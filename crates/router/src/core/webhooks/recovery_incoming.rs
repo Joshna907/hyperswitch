@@ -11,7 +11,7 @@ use futures::stream::SelectNextSome;
 use hyperswitch_domain_models::{
     gsm::GatewayStatusMap,
     payments as domain_payments,
-    revenue_recovery::{self, RecoveryPaymentIntent},
+    revenue_recovery::{self, retry_stats_document::delta_hours_slot, RecoveryPaymentIntent},
     router_data_v2::flow_common_types,
     router_flow_types,
     router_request_types::revenue_recovery as revenue_recovery_request,
@@ -43,8 +43,8 @@ use crate::{
         storage::{
             revenue_recovery as storage_revenue_recovery,
             revenue_recovery_redis_operation::{
-                LastTransactionDetails, PaymentProcessorTokenDetails, PaymentProcessorTokenStatus,
-                RedisTokenManager,
+                CustomerPaymentRecord, LastTransactionDetails, PaymentProcessorTokenDetails,
+                PaymentProcessorTokenStatus, RedisTokenManager,
             },
         },
         transformers::ForeignFrom,
@@ -366,34 +366,79 @@ fn count_retries(attempts: &[api_payments::PaymentAttemptResponse]) -> usize {
     retries.saturating_sub(1)
 }
 
+/// Hours a customer attempt must come after the MIT failure to be counted
+const CUSTOMER_ATTEMPT_MIN_HOURS_AFTER_FAILURE: u16 = 24;
+
 /// Why a customer attempt is not counted
 #[derive(Debug)]
 enum CustomerAttemptNotCounted {
-    /// No card on the attempt
-    NoCard,
     /// The invoice has no billing start yet
     NoBillingStart,
-    /// Not the invoice's card
-    OtherCard,
     /// After the invoice's grace window
     AfterGraceWindow {
         billing_started_at: time::PrimitiveDateTime,
         grace_period_days: u16,
     },
-    /// No MIT failure on the card before the attempt
+    /// No MIT failure on the invoice's card before the attempt
     NoFailureBefore,
+    /// Less than [`CUSTOMER_ATTEMPT_MIN_HOURS_AFTER_FAILURE`] hours after the failure
+    WithinDayOfFailure,
+    /// 360 hours or more after the failure
+    AfterDeltaWindow,
+    /// On session: not counted in the retry stats
+    OnSession,
 }
 
 impl CustomerAttemptNotCounted {
     fn as_str(&self) -> &'static str {
         match self {
-            Self::NoCard => "no_card",
             Self::NoBillingStart => "no_billing_start",
-            Self::OtherCard => "other_card",
             Self::AfterGraceWindow { .. } => "after_grace_window",
             Self::NoFailureBefore => "no_failure_before",
+            Self::WithinDayOfFailure => "within_day_of_failure",
+            Self::AfterDeltaWindow => "after_delta_window",
+            Self::OnSession => "on_session",
         }
     }
+
+    /// Logs the reason and counts it in `customer_attempt_not_counted`.
+    fn report(&self) {
+        logger::info!(reason = ?self, "customer attempt not counted");
+        metrics::REVENUE_RECOVERY_CUSTOMER_ATTEMPT_NOT_COUNTED
+            .add(1, router_env::metric_attributes!(("reason", self.as_str())));
+    }
+}
+
+/// The last MIT failure on the invoice's card when a customer attempt made at `made_at` is
+/// counted: inside the invoice's grace window, and
+/// [`CUSTOMER_ATTEMPT_MIN_HOURS_AFTER_FAILURE`]..=359 hours after that failure.
+fn validate_customer_attempt(
+    invoice_recovery_metadata: Option<&api_payments::PaymentRevenueRecoveryMetadata>,
+    grace_period_days: u16,
+    invoice_card_last_mit_failure: Option<LastTransactionDetails>,
+    made_at: time::PrimitiveDateTime,
+) -> Result<LastTransactionDetails, CustomerAttemptNotCounted> {
+    let billing_started_at = invoice_recovery_metadata
+        .and_then(|recovery_metadata| recovery_metadata.invoice_billing_started_at_time)
+        .ok_or(CustomerAttemptNotCounted::NoBillingStart)?;
+    if !is_within_grace_window(made_at, billing_started_at, grace_period_days) {
+        return Err(CustomerAttemptNotCounted::AfterGraceWindow {
+            billing_started_at,
+            grace_period_days,
+        });
+    }
+    let failure = invoice_card_last_mit_failure
+        .filter(|failure| failure.transaction_at < made_at)
+        .ok_or(CustomerAttemptNotCounted::NoFailureBefore)?;
+    let hours_since_failure = delta_hours_slot(
+        failure.transaction_at,
+        made_at.min(common_utils::date_time::now()),
+    )
+    .ok_or(CustomerAttemptNotCounted::AfterDeltaWindow)?;
+    if hours_since_failure < CUSTOMER_ATTEMPT_MIN_HOURS_AFTER_FAILURE {
+        return Err(CustomerAttemptNotCounted::WithinDayOfFailure);
+    }
+    Ok(failure)
 }
 
 /// Whether `made_at` is before `billing_started_at` plus `grace_period_days`.
@@ -1101,10 +1146,15 @@ impl RevenueRecoveryAttempt {
         ) || invoice_card
             .is_none_or(|card| self.0.processor_payment_method_token.as_ref() == Some(card));
 
+        let last_failure_card = if is_merchant_initiated {
+            self.0.processor_payment_method_token.as_deref()
+        } else {
+            invoice_card.map(String::as_str)
+        };
         let card_last_mit_failure = RedisTokenManager::get_last_mit_failure(
             state,
             &self.0.connector_customer_id,
-            self.0.processor_payment_method_token.as_deref(),
+            last_failure_card,
         )
         .await;
 
@@ -1144,48 +1194,70 @@ impl RevenueRecoveryAttempt {
             .await;
         }
 
-        let mit_failure_before_customer_payment =
-            if recovery_attempt.is_terminal() && !is_merchant_initiated {
-                self.validate_customer_attempt(
-                    invoice_recovery_metadata,
-                    grace_period_days,
-                    card_last_mit_failure,
-                    recovery_attempt.created_at,
-                )
-                .inspect_err(|reason| {
-                    logger::info!(?reason, "customer attempt not counted");
-                    crate::routes::metrics::REVENUE_RECOVERY_CUSTOMER_ATTEMPT_NOT_COUNTED.add(
-                        1,
-                        router_env::metric_attributes!(("reason", reason.as_str())),
-                    );
-                })
-                .ok()
-            } else {
-                None
-            };
-        let is_paid_in_full = recovery_attempt.is_paid_in_full();
-        if let Some(previous_mit_failure) = mit_failure_before_customer_payment {
-            let cluster_key = retry_stats::events::get_cluster_key_for_card(
-                state,
-                previous_mit_failure.standardised_error_code,
-                recorded_payment_intent.get_billing_country(),
-                recorded_payment_intent
-                    .extract_connector_customer_id_from_payment_intent()
-                    .ok()
-                    .as_deref(),
-                self.0.processor_payment_method_token.as_deref(),
-            )
-            .await;
-            match retry_stats::RetryOutcomeEvent::from_customer_attempt(
-                cluster_key,
-                previous_mit_failure,
+        let mit_failure_before_customer_payment = if recovery_attempt.is_terminal()
+            && customer_present == Some(common_enums::PresenceOfCustomerDuringPayment::Present)
+        {
+            validate_customer_attempt(
+                invoice_recovery_metadata,
+                grace_period_days,
+                card_last_mit_failure,
                 recovery_attempt.created_at,
-                is_paid_in_full,
-            ) {
-                Some(event) => event.record(state).await,
-                None => logger::info!(
-                    "customer attempt not counted: made 360 hours or more after the failure"
-                ),
+            )
+            .inspect_err(CustomerAttemptNotCounted::report)
+            .ok()
+        } else {
+            None
+        };
+        let is_paid_in_full = recovery_attempt.is_paid_in_full();
+        let is_off_session = setup_future_usage
+            .unwrap_or(common_enums::FutureUsage::OffSession)
+            .is_off_session();
+        match mit_failure_before_customer_payment {
+            Some(previous_mit_failure) if is_off_session => {
+                let cluster_key = retry_stats::events::get_cluster_key_for_card(
+                    state,
+                    previous_mit_failure.standardised_error_code,
+                    recorded_payment_intent.get_billing_country(),
+                    recorded_payment_intent
+                        .extract_connector_customer_id_from_payment_intent()
+                        .ok()
+                        .as_deref(),
+                    last_failure_card,
+                )
+                .await;
+                match retry_stats::RetryOutcomeEvent::from_customer_attempt(
+                    cluster_key,
+                    previous_mit_failure,
+                    recovery_attempt.created_at,
+                    is_paid_in_full,
+                ) {
+                    Some(event) => event.record(state).await,
+                    None => logger::info!(
+                        "customer attempt not counted: made 360 hours or more after the failure"
+                    ),
+                }
+            }
+            Some(_) => CustomerAttemptNotCounted::OnSession.report(),
+            None => {}
+        }
+
+        let customer_payment = mit_failure_before_customer_payment
+            .filter(|_| is_paid_in_full)
+            .and_then(|failure| {
+                CustomerPaymentRecord::for_customer_payment(
+                    recovery_attempt.created_at,
+                    failure.transaction_at,
+                )
+            });
+        if let Some(customer_payment) = customer_payment {
+            if let Err(error) = RedisTokenManager::record_customer_payment(
+                state,
+                &self.0.connector_customer_id,
+                customer_payment,
+            )
+            .await
+            {
+                logger::error!(?error, "Failed to record the customer payment");
             }
         }
 
@@ -1444,42 +1516,6 @@ impl RevenueRecoveryAttempt {
         };
 
         Ok(payment_attempt_with_recovery_intent)
-    }
-
-    /// The MIT failure this customer attempt came after, when the attempt is counted.
-    fn validate_customer_attempt(
-        &self,
-        invoice_recovery_metadata: Option<&api_payments::PaymentRevenueRecoveryMetadata>,
-        grace_period_days: u16,
-        card_last_mit_failure: Option<LastTransactionDetails>,
-        made_at: time::PrimitiveDateTime,
-    ) -> Result<LastTransactionDetails, CustomerAttemptNotCounted> {
-        let card = self
-            .0
-            .processor_payment_method_token
-            .as_deref()
-            .ok_or(CustomerAttemptNotCounted::NoCard)?;
-        let billing_started_at = invoice_recovery_metadata
-            .and_then(|recovery_metadata| recovery_metadata.invoice_billing_started_at_time)
-            .ok_or(CustomerAttemptNotCounted::NoBillingStart)?;
-        let invoice_card = invoice_recovery_metadata.map(|recovery_metadata| {
-            recovery_metadata
-                .billing_connector_payment_details
-                .payment_processor_token
-                .as_str()
-        });
-        if invoice_card != Some(card) {
-            return Err(CustomerAttemptNotCounted::OtherCard);
-        }
-        if !is_within_grace_window(made_at, billing_started_at, grace_period_days) {
-            return Err(CustomerAttemptNotCounted::AfterGraceWindow {
-                billing_started_at,
-                grace_period_days,
-            });
-        }
-        card_last_mit_failure
-            .filter(|failure| failure.transaction_at < made_at)
-            .ok_or(CustomerAttemptNotCounted::NoFailureBefore)
     }
 
     /// Store payment processor tokens in Redis for retry management
