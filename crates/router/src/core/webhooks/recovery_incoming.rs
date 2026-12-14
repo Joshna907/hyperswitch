@@ -30,7 +30,7 @@ use crate::{
         self, admin,
         errors::{self, CustomResult},
         payments::{self, helpers},
-        revenue_recovery::retry_stats,
+        revenue_recovery::{get_recovery_grace_window_end, retry_stats},
     },
     db::errors::RevenueRecoveryError,
     routes::{app::ReqState, metrics, SessionState},
@@ -372,12 +372,11 @@ const CUSTOMER_ATTEMPT_MIN_HOURS_AFTER_FAILURE: u16 = 24;
 /// Why a customer attempt is not counted
 #[derive(Debug)]
 enum CustomerAttemptNotCounted {
-    /// The invoice has no billing start yet
+    /// The invoice's grace window can't be worked out, as it has no billing start yet
     NoBillingStart,
     /// After the invoice's grace window
     AfterGraceWindow {
-        billing_started_at: time::PrimitiveDateTime,
-        grace_period_days: u16,
+        grace_window_end: time::PrimitiveDateTime,
     },
     /// No MIT failure on the invoice's card before the attempt
     NoFailureBefore,
@@ -413,19 +412,15 @@ impl CustomerAttemptNotCounted {
 /// counted: inside the invoice's grace window, and
 /// [`CUSTOMER_ATTEMPT_MIN_HOURS_AFTER_FAILURE`]..=359 hours after that failure.
 fn validate_customer_attempt(
-    invoice_recovery_metadata: Option<&api_payments::PaymentRevenueRecoveryMetadata>,
+    payment_intent: &domain_payments::PaymentIntent,
     grace_period_days: u16,
     invoice_card_last_mit_failure: Option<LastTransactionDetails>,
     made_at: time::PrimitiveDateTime,
 ) -> Result<LastTransactionDetails, CustomerAttemptNotCounted> {
-    let billing_started_at = invoice_recovery_metadata
-        .and_then(|recovery_metadata| recovery_metadata.invoice_billing_started_at_time)
-        .ok_or(CustomerAttemptNotCounted::NoBillingStart)?;
-    if !is_within_grace_window(made_at, billing_started_at, grace_period_days) {
-        return Err(CustomerAttemptNotCounted::AfterGraceWindow {
-            billing_started_at,
-            grace_period_days,
-        });
+    let grace_window_end = get_recovery_grace_window_end(payment_intent, grace_period_days)
+        .map_err(|_| CustomerAttemptNotCounted::NoBillingStart)?;
+    if made_at >= grace_window_end {
+        return Err(CustomerAttemptNotCounted::AfterGraceWindow { grace_window_end });
     }
     let failure = invoice_card_last_mit_failure
         .filter(|failure| failure.transaction_at < made_at)
@@ -439,17 +434,6 @@ fn validate_customer_attempt(
         return Err(CustomerAttemptNotCounted::WithinDayOfFailure);
     }
     Ok(failure)
-}
-
-/// Whether `made_at` is before `billing_started_at` plus `grace_period_days`.
-fn is_within_grace_window(
-    made_at: time::PrimitiveDateTime,
-    billing_started_at: time::PrimitiveDateTime,
-    grace_period_days: u16,
-) -> bool {
-    billing_started_at
-        .checked_add(time::Duration::days(i64::from(grace_period_days)))
-        .is_some_and(|grace_window_end| made_at < grace_window_end)
 }
 
 impl RevenueRecoveryInvoice {
@@ -1198,7 +1182,7 @@ impl RevenueRecoveryAttempt {
             && customer_present == Some(common_enums::PresenceOfCustomerDuringPayment::Present)
         {
             validate_customer_attempt(
-                invoice_recovery_metadata,
+                &recorded_payment_intent,
                 grace_period_days,
                 card_last_mit_failure,
                 recovery_attempt.created_at,

@@ -755,10 +755,10 @@ pub async fn perform_payments_sync(
     Ok(())
 }
 
-/// Counts an invoice whose grace window could not be established. Every caller is terminal, and
-/// they fail for unrelated reasons — the invoice carries no billing start date, the configured
-/// period pushes the end date past what a timestamp holds, or the days left do not fit the model's
-/// day count — so `reason` is what separates them.
+/// Counts an invoice whose grace window could not be established. Callers fail for unrelated
+/// reasons — the invoice carries no billing start date, the configured period pushes the end date
+/// past what a timestamp holds, or the days left do not fit the model's day count — so `reason` is
+/// what separates them.
 fn record_grace_window_unresolved(reason: &'static str) {
     metrics::REVENUE_RECOVERY_GRACE_WINDOW_UNRESOLVED
         .add(1, router_env::metric_attributes!(("reason", reason)));
@@ -766,7 +766,7 @@ fn record_grace_window_unresolved(reason: &'static str) {
 
 /// When the invoice's recovery grace window closes: its billing start plus the configured grace
 /// period.
-fn get_recovery_grace_window_end(
+pub(crate) fn get_recovery_grace_window_end(
     payment_intent: &PaymentIntent,
     grace_period_days: u16,
 ) -> CustomResult<time::PrimitiveDateTime, errors::RecoveryError> {
