@@ -390,12 +390,6 @@ impl RedisTokenManager {
                 errors::RedisError::SetFailed.into(),
             ))?;
 
-        tracing::info!(
-            connector_customer_id = %connector_customer_id,
-            recent_payments = ?record.recent_payments,
-            "Recorded a customer payment",
-        );
-
         Ok(())
     }
 
