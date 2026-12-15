@@ -371,7 +371,7 @@ impl RedisTokenManager {
         let record = CustomerPaymentRecord::merge(
             update,
             stored,
-            state.conf.revenue_recovery.customer_payment_limit.resolve(),
+            state.conf.revenue_recovery.customer_payment_limit.0,
         );
         let redis_conn =
             state

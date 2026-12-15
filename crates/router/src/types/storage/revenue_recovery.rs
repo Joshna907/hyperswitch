@@ -237,22 +237,6 @@ impl Default for CustomerPaymentLimit {
     }
 }
 
-impl CustomerPaymentLimit {
-    /// The configured limit, or the default when it is 0: a limit of 0 would keep no payment and
-    /// nothing would show it, so it warns instead.
-    pub fn resolve(self) -> usize {
-        if self.0 > 0 {
-            return self.0;
-        }
-        let fallback = Self::default().0;
-        logger::warn!(
-            fallback,
-            "revenue_recovery.customer_payment_limit is 0; using the default"
-        );
-        fallback
-    }
-}
-
 /// Exploration floor for the systematic-k sampler: the minimum inclusion probability every
 /// candidate day is guaranteed. A business dial — higher explores more and uses the model less.
 /// Values above `budget / window_length` are infeasible and get clamped at the point of use.
