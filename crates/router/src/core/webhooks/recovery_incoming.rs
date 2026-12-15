@@ -384,7 +384,7 @@ enum CustomerAttemptNotCounted {
     WithinDayOfFailure,
     /// 360 hours or more after the failure
     AfterDeltaWindow,
-    /// On session: not counted in the retry stats
+    /// On session: not counted in the retry stats or kept in the customer's payments
     OnSession,
 }
 
@@ -1226,7 +1226,7 @@ impl RevenueRecoveryAttempt {
         }
 
         let customer_payment = mit_failure_before_customer_payment
-            .filter(|_| is_paid_in_full)
+            .filter(|_| is_off_session && is_paid_in_full)
             .and_then(|failure| {
                 CustomerPaymentRecord::for_customer_payment(
                     recovery_attempt.created_at,
