@@ -173,7 +173,7 @@ impl LastTransactionDetails {
 /// invoice's card.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomerPaymentRecord {
-    /// The latest [`CustomerPaymentRecord::PAYMENT_LIMIT`] of them, oldest first
+    /// The latest `revenue_recovery.customer_payment_limit` of them, oldest first
     pub recent_payments: Vec<CustomerPayment>,
 }
 
@@ -187,9 +187,6 @@ pub struct CustomerPayment {
 }
 
 impl CustomerPaymentRecord {
-    /// How many payments a customer keeps
-    pub const PAYMENT_LIMIT: usize = 5;
-
     /// A record of one payment at `paid_at`, or `None` unless it is 0..=359 hours after
     /// `failed_at`.
     pub fn for_customer_payment(
@@ -205,9 +202,8 @@ impl CustomerPaymentRecord {
         })
     }
 
-    /// `stored` plus `update`'s payments, each `paid_at` once, keeping the latest
-    /// [`CustomerPaymentRecord::PAYMENT_LIMIT`].
-    pub fn merge(update: Self, stored: Option<Self>) -> Self {
+    /// `stored` plus `update`'s payments, each `paid_at` once, keeping the latest `limit`.
+    pub fn merge(update: Self, stored: Option<Self>, limit: usize) -> Self {
         let mut record = stored.unwrap_or_default();
         for payment in update.recent_payments {
             if !record
@@ -221,10 +217,7 @@ impl CustomerPaymentRecord {
         record
             .recent_payments
             .sort_by_key(|payment| payment.paid_at);
-        let older = record
-            .recent_payments
-            .len()
-            .saturating_sub(Self::PAYMENT_LIMIT);
+        let older = record.recent_payments.len().saturating_sub(limit);
         record.recent_payments.drain(..older);
         record
     }
@@ -367,7 +360,7 @@ impl RedisTokenManager {
     }
 
     /// Adds `update`'s payments to the customer's, keeping the latest
-    /// [`CustomerPaymentRecord::PAYMENT_LIMIT`], for `redis_ttl_in_seconds` from now.
+    /// `revenue_recovery.customer_payment_limit`, for `redis_ttl_in_seconds` from now.
     #[instrument(skip_all)]
     pub async fn record_customer_payment(
         state: &SessionState,
@@ -375,7 +368,11 @@ impl RedisTokenManager {
         update: CustomerPaymentRecord,
     ) -> CustomResult<(), errors::StorageError> {
         let stored = Self::get_customer_payments(state, connector_customer_id).await?;
-        let record = CustomerPaymentRecord::merge(update, stored);
+        let record = CustomerPaymentRecord::merge(
+            update,
+            stored,
+            state.conf.revenue_recovery.customer_payment_limit.resolve(),
+        );
         let redis_conn =
             state
                 .store

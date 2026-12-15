@@ -162,6 +162,10 @@ pub struct RevenueRecoverySettings {
     /// equally. `ROUTER__REVENUE_RECOVERY__TIE_TOLERANCE`. See [`TieTolerance`] before raising it.
     #[serde(default)]
     pub tie_tolerance: TieTolerance,
+    /// How many of their latest payments a customer keeps.
+    /// `ROUTER__REVENUE_RECOVERY__CUSTOMER_PAYMENT_LIMIT`; 5 when omitted.
+    #[serde(default)]
+    pub customer_payment_limit: CustomerPaymentLimit,
 }
 
 /// Redis distributed-lock settings for revenue-recovery retry-stats recording
@@ -217,6 +221,33 @@ impl DefaultRetryHour {
             configured = self.0,
             fallback,
             "revenue_recovery.default_retry_hour_utc is outside 0-23; using the default"
+        );
+        fallback
+    }
+}
+
+/// How many of their latest payments a customer keeps. A newtype so its default of 5 applies both
+/// when the config omits it and to `#[derive(Default)]` on the settings.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+pub struct CustomerPaymentLimit(pub usize);
+
+impl Default for CustomerPaymentLimit {
+    fn default() -> Self {
+        Self(5)
+    }
+}
+
+impl CustomerPaymentLimit {
+    /// The configured limit, or the default when it is 0: a limit of 0 would keep no payment and
+    /// nothing would show it, so it warns instead.
+    pub fn resolve(self) -> usize {
+        if self.0 > 0 {
+            return self.0;
+        }
+        let fallback = Self::default().0;
+        logger::warn!(
+            fallback,
+            "revenue_recovery.customer_payment_limit is 0; using the default"
         );
         fallback
     }
