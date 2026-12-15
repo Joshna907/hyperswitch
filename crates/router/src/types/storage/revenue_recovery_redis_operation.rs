@@ -169,8 +169,8 @@ impl LastTransactionDetails {
     }
 }
 
-/// A customer's latest full payments made present and off session, each with the hours since the
-/// last MIT failure on the invoice's card.
+/// A customer's latest full payments, each with the hours since the last MIT failure on the
+/// invoice's card.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomerPaymentRecord {
     /// The latest `revenue_recovery.customer_payment_limit` of them, oldest first
