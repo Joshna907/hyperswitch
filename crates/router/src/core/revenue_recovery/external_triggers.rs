@@ -1122,16 +1122,11 @@ async fn apply_recovery_request_under_lock(
         ..
     } = context;
     let merchant_id = tracking_data.merchant_id.clone();
-    let customer_digest = crypto::Sha256
-        .generate_digest(request.connector_customer_id.peek().as_bytes())
-        .change_context(errors::ApiErrorResponse::InternalServerError)
-        .attach_printable("Failed to hash the connector customer id")
-        .map_err(|error| recovery_request_step_failed("lock", error))?;
     let customer_lock = LockAction::Hold {
         input: LockingInput {
             unique_locking_key: format!(
                 "recovery_customer_{}",
-                BASE64_ENGINE_URL_SAFE_NO_PAD.encode(customer_digest)
+                request.connector_customer_id.peek()
             ),
             api_identifier: lock_utils::ApiIdentifier::Payments,
             override_lock_retries: Some(1),
